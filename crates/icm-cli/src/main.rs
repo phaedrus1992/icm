@@ -17,6 +17,8 @@ mod extract_semantic;
 // own 2D layout, and (issue: large real stores scatter/stall when laid out
 // client-side in the browser) a 3D variant the web dashboard now computes
 // server-side in web.rs instead of running physics in the browser.
+#[cfg(feature = "http-api")]
+mod aml;
 #[cfg(any(feature = "tui", feature = "web"))]
 mod graph_layout;
 #[cfg(feature = "http-api")]
@@ -25,6 +27,8 @@ mod import;
 mod install_manifest;
 #[cfg(test)]
 mod learn_tests;
+#[cfg(feature = "http-api")]
+mod tls;
 // First-launch onnxruntime resolution for the load-dynamic embeddings build
 // (issue #345). Only the dynamic build needs a runtime downloaded at execution
 // time; the static build links onnxruntime in.
@@ -178,6 +182,11 @@ enum Commands {
         /// `$ICM_RECALL_ENGINE`.
         #[arg(long)]
         engine: Option<String>,
+
+        /// Also print the memoir concepts the query is about (up to 3),
+        /// with their typed relations. Ignored with `--format json|toml`.
+        #[arg(long)]
+        concepts: bool,
     },
 
     /// List memories
@@ -906,10 +915,19 @@ enum Commands {
         #[arg(long = "http-proxy", value_name = "URL", conflicts_with = "http")]
         http_proxy: Option<String>,
 
-        /// Bearer token used by the HTTP server or proxy.
+        /// Bearer token used by the HTTP server or proxy. Prefer
+        /// `$ICM_HTTP_TOKEN` or `[http] token_file`: a flag shows in `ps`.
+        /// A non-loopback bind needs one of at least 32 characters.
         #[cfg(feature = "http-api")]
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
+
+        /// Serve `--http` over HTTPS, as `[http.tls] enabled = true` does:
+        /// the certificate set in `[http.tls]`, else `cert.pem` + `key.pem`
+        /// in its `dir`, else a self-signed one generated there.
+        #[cfg(feature = "http-api")]
+        #[arg(long, requires = "http")]
+        tls: bool,
     },
 
     /// Hook handlers shared across Claude Code, Codex, Gemini, and
@@ -2264,6 +2282,11 @@ fn main() -> Result<()> {
         ..
     } = &cli.command
     {
+        let token = http_api::resolve_token(
+            token.as_deref(),
+            std::env::var("ICM_HTTP_TOKEN").ok(),
+            &cfg.http.token_file,
+        )?;
         return http_api::run_mcp_stdio_proxy(
             base_url,
             token.as_deref(),
@@ -2510,38 +2533,52 @@ fn main() -> Result<()> {
             format,
             max_tokens,
             engine,
+            concepts,
         } => {
             #[cfg(feature = "embeddings")]
             let emb_ref = embedder.as_ref().map(|e| e as &dyn icm_core::Embedder);
             #[cfg(not(feature = "embeddings"))]
             let emb_ref: Option<&dyn icm_core::Embedder> = None;
-            match icm_store::RecallEngine::resolve(engine.as_deref(), max_tokens.is_some())? {
-                icm_store::RecallEngine::V2 => cmd_recall_v2(
-                    &store,
-                    emb_ref,
-                    &icm_store::RecallRequest {
-                        query: &query,
+            let show_concepts = concepts
+                && matches!(
+                    format,
+                    recall_format::RecallFormat::Toon | recall_format::RecallFormat::Detail
+                );
+            let res =
+                match icm_store::RecallEngine::resolve(engine.as_deref(), max_tokens.is_some())? {
+                    icm_store::RecallEngine::V2 => cmd_recall_v2(
+                        &store,
+                        emb_ref,
+                        &icm_store::RecallRequest {
+                            query: &query,
+                            limit,
+                            max_tokens,
+                            topic: topic.as_deref(),
+                            keyword: keyword.as_deref(),
+                            project: project.as_deref(),
+                            now: None,
+                            expand_neighbors: true,
+                        },
+                        format,
+                    ),
+                    icm_store::RecallEngine::Legacy => cmd_recall(
+                        &store,
+                        emb_ref,
+                        &query,
+                        topic.as_deref(),
                         limit,
-                        max_tokens,
-                        topic: topic.as_deref(),
-                        keyword: keyword.as_deref(),
-                        project: project.as_deref(),
-                        now: None,
-                        expand_neighbors: true,
-                    },
-                    format,
-                ),
-                icm_store::RecallEngine::Legacy => cmd_recall(
-                    &store,
-                    emb_ref,
-                    &query,
-                    topic.as_deref(),
-                    limit,
-                    keyword.as_deref(),
-                    project.as_deref(),
-                    format,
-                ),
+                        keyword.as_deref(),
+                        project.as_deref(),
+                        format,
+                    ),
+                };
+            if res.is_ok() && show_concepts {
+                // A backend without memoirs simply has nothing to add.
+                if let Ok(items) = icm_core::concept_context(&store, &query, 3) {
+                    print!("{}", icm_core::format_concept_context(&items));
+                }
             }
+            res
         }
         Commands::List {
             topic,
@@ -3010,6 +3047,8 @@ fn main() -> Result<()> {
                 http_proxy: _,
             #[cfg(feature = "http-api")]
             token,
+            #[cfg(feature = "http-api")]
+            tls,
         } => {
             #[cfg(feature = "web")]
             if expose {
@@ -3027,6 +3066,19 @@ fn main() -> Result<()> {
             // stdio, so it's an `if let`, not an `else if expose`.
             #[cfg(feature = "http-api")]
             if let Some(addr) = http {
+                let token = http_api::resolve_token(
+                    token.as_deref(),
+                    std::env::var("ICM_HTTP_TOKEN").ok(),
+                    &cfg.http.token_file,
+                )?;
+                // Before generating any certificate for a server that
+                // would not start.
+                http_api::check_bind_requires_token(&addr, &token).map_err(anyhow::Error::msg)?;
+                let tls = if tls || cfg.http.tls.enabled {
+                    Some(tls::resolve(&cfg.http.tls, tls::default_dir())?)
+                } else {
+                    None
+                };
                 let boxed_emb: Option<Box<dyn icm_core::Embedder + Send + Sync>> =
                     embedder.map(|e| Box::new(e) as Box<dyn icm_core::Embedder + Send + Sync>);
                 let auto_consolidate = icm_mcp::AutoConsolidate {
@@ -3041,6 +3093,29 @@ fn main() -> Result<()> {
                     token,
                     auto_consolidate,
                     cfg.mcp.instructions.clone(),
+                    http_api::ServeOptions {
+                        tls,
+                        mcp: cfg.http.mcp,
+                        request_timeout: std::time::Duration::from_secs(
+                            cfg.http.request_timeout_secs.max(1),
+                        ),
+                        header_timeout: std::time::Duration::from_secs(
+                            cfg.http.header_timeout_secs.max(1),
+                        ),
+                        max_concurrent: cfg.http.max_concurrent,
+                        aml: cfg.http.aml.then(|| crate::aml::AmlOptions {
+                            dir: match cfg.http.aml_dir.trim() {
+                                "" => directories::ProjectDirs::from("dev", "icm", "icm")
+                                    .map_or_else(
+                                        || PathBuf::from("aml"),
+                                        |d| d.data_dir().join("aml"),
+                                    ),
+                                dir => PathBuf::from(dir),
+                            },
+                            max_users: cfg.http.aml_max_users.max(1),
+                            max_body_bytes: cfg.http.aml_max_body_mb.max(1).saturating_mul(1 << 20),
+                        }),
+                    },
                 );
             }
             #[cfg(feature = "embeddings")]
@@ -3468,9 +3543,24 @@ fn cmd_recall(
     let query_limit = recall_query_limit(limit, filters_active);
 
     // Try hybrid search if embedder is available; fall back to FTS / keywords.
+    // Log each failure: the fallback has no scores, and without a log a
+    // broken embedder looks like a keyword-only setup.
     let scored: Option<Vec<(Memory, f32)>> = embedder
-        .and_then(|emb| emb.embed_query(query).ok())
-        .and_then(|query_emb| store.search_hybrid(query, &query_emb, query_limit).ok());
+        .and_then(|emb| {
+            emb.embed_query(query)
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "query embedding failed; recall uses keyword search")
+                })
+                .ok()
+        })
+        .and_then(|query_emb| {
+            store
+                .search_hybrid(query, &query_emb, query_limit)
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "hybrid search failed; recall uses keyword search")
+                })
+                .ok()
+        });
 
     let (mut results, has_score): (Vec<(Memory, Option<f32>)>, bool) = match scored {
         Some(scored) => {
@@ -3518,6 +3608,7 @@ fn cmd_recall(
     let max_neighbors = (limit / 3).max(1);
     let expanded = store
         .expand_with_neighbors(&scored_for_expand, max_neighbors, 0.5, limit)
+        .inspect_err(|e| tracing::warn!(error = %e, "neighbor expansion failed during recall"))
         .unwrap_or(scored_for_expand);
 
     let mut final_results: Vec<(Memory, Option<f32>)> = if has_score {
@@ -3546,7 +3637,9 @@ fn cmd_recall(
     }
 
     let ids: Vec<&str> = final_results.iter().map(|(m, _)| m.id.as_str()).collect();
-    let _ = store.batch_update_access(&ids);
+    if let Err(e) = store.batch_update_access(&ids) {
+        tracing::warn!(error = %e, "access-count update failed during recall");
+    }
 
     let rendered = recall_format::render(&final_results, format)?;
     print!("{rendered}");
@@ -3660,6 +3753,9 @@ fn recall_header_tokens(with_score: bool, format: recall_format::RecallFormat) -
         with_score.then_some(0.0),
     )];
     let header_chars = recall_format::render(&probe, format)
+        .inspect_err(
+            |e| tracing::warn!(error = %e, "recall header render failed; budget counts no header"),
+        )
         .ok()
         .and_then(|body| body.split_once('\n').map(|(h, _)| h.chars().count()))
         .unwrap_or(0);
@@ -3909,7 +4005,13 @@ fn cmd_feedback_search(
     topic: Option<&str>,
     limit: usize,
 ) -> Result<()> {
-    let query_embedding = embedder.and_then(|emb| emb.embed_query(query).ok());
+    let query_embedding = embedder.and_then(|emb| {
+        emb.embed_query(query)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "query embedding failed; feedback search uses keyword search")
+            })
+            .ok()
+    });
     let results = store.search_feedback(query, query_embedding.as_deref(), topic, limit)?;
     if results.is_empty() {
         println!("No feedback found.");
@@ -5456,7 +5558,7 @@ fn cmd_hook_prompt(
     // `[recall]` was documented but never read: the hook always injected 5
     // memories, `enabled = false` included. It turns off the injection
     // only; the extraction below still runs.
-    if recall_cfg.enabled {
+    if recall_cfg.enabled && prompt_word_count(message) >= recall_cfg.min_prompt_words {
         let from_server = Some(recall_cfg.server_url.trim())
             .filter(|url| !url.is_empty())
             .and_then(|url| {
@@ -5465,7 +5567,7 @@ fn cmd_hook_prompt(
                     .and_then(|name| std::env::var(name).ok());
                 // The whole prompt, not the 200 bytes the keyword recall
                 // takes: the meaning is in the sentence.
-                extract::recall_context_from_server(
+                extract::recall_memories_from_server(
                     url,
                     token.as_deref(),
                     truncate_at_char_boundary(message, 2_000),
@@ -5474,12 +5576,27 @@ fn cmd_hook_prompt(
                     std::time::Duration::from_millis(recall_cfg.server_timeout_ms),
                 )
             });
-        let ctx = match from_server {
-            Some(ctx) => ctx,
-            None => extract::recall_context(store, query, project_filter, recall_cfg.limit)?,
+        let memories = match from_server {
+            Some(m) => m,
+            None => extract::recall_memories(store, query, project_filter, recall_cfg.limit)?,
         };
+        let seen_file = recall_cfg
+            .skip_seen
+            .then(|| seen_recall_path(&json))
+            .flatten();
+        let seen = seen_file.as_deref().map(read_seen_ids).unwrap_or_default();
+        let fresh: Vec<_> = memories
+            .into_iter()
+            .filter(|m| !seen.contains(&m.id))
+            .collect();
+        // Only the memories actually rendered: a paraphrase or a memory past
+        // the size cap left out now can still come on a later prompt.
+        let (ctx, ids) = extract::render_recall_context_with_ids(fresh);
         if !ctx.is_empty() {
             emit_hook_context(&ctx);
+            if let Some(path) = &seen_file {
+                record_seen_ids(path, &ids);
+            }
         }
     }
 
@@ -5524,6 +5641,113 @@ fn cmd_hook_prompt(
     }
 
     Ok(())
+}
+
+/// Words of a prompt, for `[recall] min_prompt_words`: whitespace-separated
+/// tokens with a letter or digit, except that every Han, Hiragana, Katakana
+/// or Hangul character counts as one word. Chinese and Japanese put no space
+/// between words and a Korean word is often two syllables, so "数据库迁移失败"
+/// (one token) or "배포 실패" (two) would otherwise get no recall.
+fn prompt_word_count(message: &str) -> usize {
+    message
+        .split_whitespace()
+        .map(|token| {
+            let cjk = token.chars().filter(|c| is_cjk(*c)).count();
+            let other = token.chars().any(|c| c.is_alphanumeric() && !is_cjk(c));
+            cjk + usize::from(other)
+        })
+        .sum()
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30FF}'   // Hiragana, Katakana
+        | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+        | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+        | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+        | '\u{AC00}'..='\u{D7A3}' // Hangul syllables
+    )
+}
+
+/// Where the hook keeps the ids of the memories it injected in a session
+/// (one per line), or `None` without a usable `session_id`.
+fn seen_recall_path(json: &Value) -> Option<PathBuf> {
+    let id = json.get("session_id")?.as_str()?;
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(seen_recall_dir().join(id))
+}
+
+/// One directory per user under the temp dir: on a shared `/tmp`, another
+/// user's directory must not block this one, nor be readable by it.
+fn seen_recall_dir() -> PathBuf {
+    #[cfg(unix)]
+    // SAFETY: getuid has no precondition and cannot fail.
+    let name = format!("icm-hook-recall-{}", unsafe { libc::getuid() });
+    #[cfg(not(unix))]
+    let name = String::from("icm-hook-recall");
+    std::env::temp_dir().join(name)
+}
+
+fn read_seen_ids(path: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Appends `ids` to the session's file. Files of sessions untouched for two
+/// days are removed on the way, so the directory stays small.
+fn record_seen_ids(path: &Path, ids: &[String]) {
+    use std::io::Write as _;
+    let Some(dir) = path.parent() else { return };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if builder.create(dir).is_err() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        for e in entries.flatten() {
+            if e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < old)
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(
+            ids.iter()
+                .map(|i| format!("{i}\n"))
+                .collect::<String>()
+                .as_bytes(),
+        );
+    }
+}
+
+/// A session that starts, resumes, clears or compacts no longer holds the
+/// memories injected before: forget them so they can be recalled again.
+fn forget_seen_recall(stdin_json: &str) {
+    if let Some(path) = serde_json::from_str::<Value>(stdin_json)
+        .ok()
+        .as_ref()
+        .and_then(seen_recall_path)
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Output target for hook stdout. Different agent runtimes have
@@ -5611,6 +5835,7 @@ fn format_hook_context(ctx: &str, fmt: HookOutputFormat) -> String {
 /// the hook decides to suppress output (empty store, no matching memories).
 fn cmd_hook_start(store: &Store, max_tokens: usize) -> Result<()> {
     let input = read_stdin_utf8_lossy().unwrap_or_default();
+    forget_seen_recall(&input);
 
     let pack = build_hook_start_pack(store, &input, max_tokens)?;
     if pack.is_empty() {
@@ -8869,6 +9094,23 @@ fn detect_tool(name: &str, home: &str, vscode_data: &Path) -> bool {
 mod binary_in_path_tests {
     use super::*;
 
+    #[test]
+    fn prompt_word_count_counts_cjk_characters() {
+        assert_eq!(prompt_word_count("kubernetes ok"), 2);
+        assert_eq!(prompt_word_count("ok"), 1);
+        assert_eq!(prompt_word_count("  -- ?"), 0);
+        // No space between Chinese or Japanese words; Korean words are short.
+        assert_eq!(prompt_word_count("数据库迁移失败"), 7);
+        assert_eq!(prompt_word_count("デプロイ失敗"), 6);
+        assert_eq!(prompt_word_count("배포 실패"), 4);
+        assert_eq!(prompt_word_count("API失败"), 3);
+        // All three get recall with the default min_prompt_words = 3.
+        let min = config::RecallConfig::default().min_prompt_words;
+        for p in ["数据库迁移失败", "デプロイ失敗", "배포 실패"] {
+            assert!(prompt_word_count(p) >= min, "{p}");
+        }
+    }
+
     /// Issue #428: `binary_in_path` must find a real, definitely-installed
     /// binary. `cargo` itself is the safest choice — every CI job (and any
     /// dev machine running `cargo test`) has it on `$PATH` by construction,
@@ -11103,7 +11345,10 @@ fn cmd_recall_context(store: &Store, query: &str, limit: usize) -> Result<()> {
 fn detect_project() -> String {
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
-        Err(_) => return "unknown".to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot read the cwd; project is \"unknown\"");
+            return "unknown".to_string();
+        }
     };
     let path_str = cwd.to_string_lossy();
     project_from_path(&path_str).unwrap_or_else(|| "unknown".to_string())

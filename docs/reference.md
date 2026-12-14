@@ -190,6 +190,65 @@ curl -s -X POST '127.0.0.1:11435/recall?format=json' \
 
 Endpoints: `POST /store`, `POST /recall`, `POST /consolidate`, `GET /stats`, `GET /topics`, `GET /health`. Optional `--token <T>` enables `Authorization: Bearer <T>` on every request (health stays open as a liveness probe). Bound to whatever address you pass; `127.0.0.1:<port>` keeps the server localhost-only.
 
+### HTTPS
+
+`--tls` (or `enabled = true` in `[http.tls]`) serves the same API over HTTPS. The certificate is taken, in order, from `cert` + `key` (a CA-issued or wildcard certificate), then from `cert.pem` + `key.pem` in `dir`, and otherwise a self-signed certificate is generated in `dir` on the first start and reused afterwards.
+
+```toml
+[http.tls]
+enabled = true
+# Your own certificate (both or neither):
+# cert = "/etc/ssl/icm/fullchain.pem"
+# key  = "/etc/ssl/icm/privkey.pem"
+# Otherwise cert.pem + key.pem in this directory (default: <data dir>/tls):
+# dir = "~/.config/icm/tls"
+# Generate a self-signed pair there when it is empty (default: true):
+# self_signed = true
+# Extra names of the generated certificate (localhost, 127.0.0.1, ::1 are always in):
+# names = ["icm.example.com", "192.168.1.10"]
+```
+
+```bash
+ICM_HTTP_TOKEN="$(cat ~/.config/icm/http-token)" icm serve --http 0.0.0.0:11435 --tls
+# Generated certificate, Linux default data dir:
+curl --cacert ~/.local/share/icm/tls/cert.pem https://localhost:11435/health
+```
+
+A generated certificate (CN `icm`, valid two years) is not trusted by clients until you give them `cert.pem` (`curl --cacert`, or add it to the system store). The private key is written with mode 0600.
+
+### Exposing the server
+
+A non-loopback bind requires a token of at least 32 characters (`openssl rand -hex 32`). Give it through `$ICM_HTTP_TOKEN` or `[http] token_file` rather than `--token`, which shows in `ps`. Without TLS on such a bind, icm warns that the token travels in clear text.
+
+```toml
+[http]
+token_file = "~/.config/icm/http-token"  # first line; --token and $ICM_HTTP_TOKEN win
+mcp = true                  # false: no POST /mcp, only the REST routes
+request_timeout_secs = 60   # a request (body read included) gets 408 after this
+header_timeout_secs = 10    # a connection that has not sent its headers is closed
+max_concurrent = 32         # requests at once; more get 503
+```
+
+One token gives full read and write access to the store, `/mcp` included: serve a dedicated database (`--db`) when the callers should not see your own memories. Over a non-loopback bind, `icm_learn` (it scans a server directory) is refused. Without a token, only a local `Host` (`localhost`, `127.0.0.1`, `[::1]`) is served, so a web page cannot reach the API through DNS rebinding. `POST /store` takes a `raw` excerpt of at most 64 KB, as `content`.
+
+### Agent Memory Leaderboard API
+
+`[http] aml = true` adds the two routes the [Agent Memory Leaderboard](https://agentmemories.ai) calls; the platform does the answering and scoring.
+
+```toml
+[http]
+aml = true
+aml_dir = "/srv/icm-aml"     # one database per user_id (default: <data dir>/aml)
+aml_max_users = 10000        # most user databases; a new user past it gets 403
+aml_max_body_mb = 16         # largest /aml/add body (a whole conversation in one request)
+request_timeout_secs = 1800  # the platform allows up to 30 minutes per request
+```
+
+- `POST /aml/add` `{request_id, messages: [{role, timestamp, content}], user_id, session_id}`: each message becomes one memory `[YYYY-MM-DD HH:MM] role: content`, dated by its timestamp (Unix milliseconds). Answers `{success, request_id, user_id, session_id}` once stored and searchable.
+- `POST /aml/search` `{query, options?, user_id, top_k}`: hybrid recall of that user's memories; multiple-choice `options` are ranked as extra queries and fused with the question. Answers `{data: [{id, content, score, created_at}]}`, at most `top_k` (100 max).
+
+`user_id` is the only isolation key: each one gets its own SQLite database in `aml_dir` (named by a hash of the id), so the server's own store is never read or written by these routes. They sit behind the same token, timeouts and limits as the rest of the API. A `user_id` is at most 256 bytes with no control characters; once `aml_dir` holds `aml_max_users` databases (earlier runs included), an `/aml/add` for a new user answers 403 until you raise the limit or clear the directory. `/aml/add` takes bodies up to `aml_max_body_mb` (axum's 2 MB default is too small for one long conversation); each request in flight may buffer that much, so keep `aml_max_body_mb` x `max_concurrent` within the server's memory. Every error on `/aml/*` is JSON, `{"success": false, "error": "..."}`; an internal error is logged on the server's stderr and answered as `internal error`.
+
 `/recall` takes `"read_only": true` to record no access and apply no decay (what the prompt hook sends: a recall nobody asked for must not count as a use).
 
 The embedding model is loaded once instead of on every CLI call, so any scripting language can hit semantic recall with plain `curl`. The UserPromptSubmit hook uses it when `[recall] server_url` points at it: with the model warm, its recall is hybrid instead of keywords only, and it falls back to its own keyword recall when the server does not answer within `server_timeout_ms`. On 100 questions over 14 real sessions, hybrid recall of 10 memories answered about 6 more than keyword recall of 5. Requires the `http-api` feature (enabled by default). Issue [#290](https://github.com/rtk-ai/icm/issues/290).
@@ -246,6 +305,10 @@ icm memoir search -m "system-architecture" "service" --label "domain:auth"
 
 # Inspect neighborhood
 icm memoir inspect -m "system-architecture" "auth-service" -D 2
+
+# Recall with graph context: also prints the memoir concepts the query is
+# about, with their typed relations (MCP: "concepts": true on icm_memory_recall)
+icm recall "why is checkout slow" --concepts
 
 # Export graph (formats: json, dot, ascii, ai)
 icm memoir export -m "system-architecture" -f ascii   # Box-drawing with confidence bars
